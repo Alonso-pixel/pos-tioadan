@@ -1,0 +1,26 @@
+============================================================
+XLSX Import Error Log
+============================================================
+Date: 2025-11-01 14:52:12
+File: C:/Users/Admin/Downloads/LP- PAME SUSPENSION TRACKONE.xlsx
+
+Summary:
+- Products imported: 1099
+- Products updated: 0
+- Errors encountered: 12
+
+============================================================
+Detailed Errors:
+============================================================
+Fila 606: Valores numéricos inválidos
+Fila 614: Valores numéricos inválidos
+Fila 615: Valores numéricos inválidos
+Fila 642: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
+Fila 644: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
+Fila 654: Valores numéricos inválidos
+Fila 809: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
+Fila 834: Valores numéricos inválidos
+Fila 1054: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
+Fila 1105: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
+Fila 1110: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
+Fila 1112: Faltan campos requeridos (CLAVE, DESCRIPCION, P/VENTA)
