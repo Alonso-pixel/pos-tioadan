@@ -38,3 +38,16 @@ wheels/
 # OS
 .DS_Store
 Thumbs.db
+
+# Error logs and receipts
+error_logs/
+receipts/
+
+# Notification system
+config.json
+notification_state.db
+logs/
+*.log
+
+# Reports
+reports/

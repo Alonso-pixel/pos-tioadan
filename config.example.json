@@ -1,0 +1,37 @@
+{
+  "telegram": {
+    "bot_token": "123456789:ABCdefGHIjklMNOpqrsTUVwxyz-EXAMPLE",
+    "chat_id": "123456789"
+  },
+  "polling": {
+    "zero_stock_interval_seconds": 300,
+    "health_check_interval_seconds": 60
+  },
+  "daily_report": {
+    "send_time": "08:00",
+    "timezone": "America/Mexico_City",
+    "top_products_count": 10,
+    "metric": "quantity"
+  },
+  "database": {
+    "pos_db_path": "pos_inventory.db",
+    "state_db_path": "notification_state.db"
+  },
+  "logging": {
+    "log_level": "INFO",
+    "log_file": "logs/notification_service.log",
+    "error_log_file": "logs/notification_errors.log",
+    "max_bytes": 10485760,
+    "backup_count": 5
+  },
+  "notifications": {
+    "out_of_stock": {
+      "enabled": true,
+      "message_template": "⚠️ ALERTA: Producto agotado\n\n📦 Producto: {name}\n🔑 Clave: {barcode}\n🏷️ Categoría: {category}\n🏢 Marca: {brand}\n\n⏰ {timestamp}"
+    },
+    "daily_report": {
+      "enabled": true,
+      "message_template": "📊 REPORTE DIARIO - {date}\n\n🏆 Top {count} Productos Más Vendidos:\n\n{products}\n\n💰 Ventas totales: ${total:.2f}\n📦 Productos únicos vendidos: {unique_count}"
+    }
+  }
+}

@@ -6,6 +6,16 @@ from datetime import datetime
 from fpdf import FPDF
 from openpyxl import load_workbook
 import os
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
+def round_price(value):
+    """Round monetary values to 1 decimal place using standard rounding (round half up)"""
+    try:
+        # Use Decimal for precise rounding to avoid banker's rounding
+        decimal_value = Decimal(str(float(value)))
+        return float(decimal_value.quantize(Decimal('0.1'), rounding=ROUND_HALF_UP))
+    except (ValueError, TypeError, InvalidOperation):
+        return 0.0
 
 # Database Module
 class Database:
@@ -26,7 +36,8 @@ class Database:
                 name TEXT NOT NULL,
                 price REAL NOT NULL,
                 quantity INTEGER NOT NULL,
-                category TEXT
+                category TEXT,
+                brand TEXT
             )
         ''')
 
@@ -57,6 +68,20 @@ class Database:
         except sqlite3.OperationalError:
             pass  # Column already exists
 
+        # Add brand column if it doesn't exist (for existing databases)
+        try:
+            cursor.execute('ALTER TABLE products ADD COLUMN brand TEXT DEFAULT "General"')
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
+        # Add product_barcode column if it doesn't exist (for existing databases)
+        try:
+            cursor.execute('ALTER TABLE products ADD COLUMN product_barcode TEXT DEFAULT ""')
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
         # Folio counter table
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS folio_counter (
@@ -72,16 +97,61 @@ class Database:
 
         conn.commit()
         conn.close()
-    
-    def add_product(self, barcode, name, price, quantity, category="General", cost=0):
+
+        # Run one-time price rounding migration
+        self.migrate_prices_to_one_decimal()
+
+    def migrate_prices_to_one_decimal(self):
+        """One-time migration: Round all prices and costs to 1 decimal place"""
+        try:
+            conn = sqlite3.connect(self.db_name)
+            cursor = conn.cursor()
+
+            # Check if migration already ran
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS migrations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+            ''')
+
+            cursor.execute('SELECT COUNT(*) FROM migrations WHERE name = ?',
+                          ('round_prices_to_one_decimal',))
+            if cursor.fetchone()[0] > 0:
+                conn.close()
+                return  # Migration already applied
+
+            # Perform migration: Round price and cost to 1 decimal
+            cursor.execute('''
+                UPDATE products
+                SET price = ROUND(price, 1),
+                    cost = ROUND(cost, 1)
+            ''')
+
+            # Record migration
+            cursor.execute('''
+                INSERT INTO migrations (name, applied_at)
+                VALUES (?, ?)
+            ''', ('round_prices_to_one_decimal', datetime.now().isoformat()))
+
+            conn.commit()
+            conn.close()
+
+        except Exception as e:
+            print(f"Migration error: {e}")
+            if 'conn' in locals():
+                conn.close()
+
+    def add_product(self, barcode, name, price, quantity, category="General", cost=0, brand="General", product_barcode=""):
         """Add a new product to inventory"""
         try:
             conn = sqlite3.connect(self.db_name)
             cursor = conn.cursor()
             cursor.execute('''
-                INSERT INTO products (barcode, name, price, quantity, category, cost)
-                VALUES (?, ?, ?, ?, ?, ?)
-            ''', (barcode, name, price, quantity, category, cost))
+                INSERT INTO products (barcode, name, price, quantity, category, cost, brand, product_barcode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (barcode, name, round_price(price), quantity, category, round_price(cost), brand, product_barcode))
             conn.commit()
             conn.close()
             return True
@@ -89,27 +159,71 @@ class Database:
             return False
     
     def get_product_by_barcode(self, barcode):
-        """Retrieve product by barcode with columns in correct order"""
+        """Retrieve product by Clave (internal code) with columns in correct order"""
         conn = sqlite3.connect(self.db_name)
         cursor = conn.cursor()
         # Explicitly specify column order
         cursor.execute('''
-            SELECT id, barcode, name, cost, price, quantity, category
-            FROM products 
+            SELECT id, barcode, product_barcode, name, cost, price, quantity, category, brand
+            FROM products
             WHERE barcode = ?
         ''', (barcode,))
         product = cursor.fetchone()
         conn.close()
         return product
-    
+
+    def get_product_by_product_barcode(self, product_barcode):
+        """Retrieve product by Código de barras (actual product barcode) with columns in correct order"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        # Explicitly specify column order
+        cursor.execute('''
+            SELECT id, barcode, product_barcode, name, cost, price, quantity, category, brand
+            FROM products
+            WHERE product_barcode = ? AND product_barcode != ""
+        ''', (product_barcode,))
+        product = cursor.fetchone()
+        conn.close()
+        return product
+
+    def search_products_by_clave_partial(self, search_term):
+        """Search products where Clave (barcode) contains the search term (case-insensitive)"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        # Use LIKE with COLLATE NOCASE for case-insensitive partial matching
+        cursor.execute('''
+            SELECT id, barcode, product_barcode, name, cost, price, quantity, category, brand
+            FROM products
+            WHERE barcode LIKE ? COLLATE NOCASE
+            ORDER BY barcode
+        ''', (f'%{search_term}%',))
+        products = cursor.fetchall()
+        conn.close()
+        return products
+
+    def search_products_by_barcode_partial(self, search_term):
+        """Search products where Código de barras contains the search term (case-insensitive)"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        # Use LIKE with COLLATE NOCASE for case-insensitive partial matching, excluding empty barcodes
+        cursor.execute('''
+            SELECT id, barcode, product_barcode, name, cost, price, quantity, category, brand
+            FROM products
+            WHERE product_barcode LIKE ? COLLATE NOCASE AND product_barcode != ""
+            ORDER BY product_barcode
+        ''', (f'%{search_term}%',))
+        products = cursor.fetchall()
+        conn.close()
+        return products
+
     def get_all_products(self):
         """Get all products with columns in correct display order"""
         conn = sqlite3.connect(self.db_name)
         cursor = conn.cursor()
         # Explicitly specify column order to match TreeView display
         cursor.execute('''
-            SELECT id, barcode, name, cost, price, quantity, category
-            FROM products 
+            SELECT id, barcode, product_barcode, name, cost, price, quantity, category, brand
+            FROM products
             ORDER BY name
         ''')
         products = cursor.fetchall()
@@ -125,16 +239,16 @@ class Database:
         conn.commit()
         conn.close()
 
-    def update_product(self, product_id, barcode, name, price, quantity, category, cost=0):
+    def update_product(self, product_id, barcode, name, price, quantity, category, cost=0, brand="General", product_barcode=""):
         """Update all product fields"""
         try:
             conn = sqlite3.connect(self.db_name)
             cursor = conn.cursor()
             cursor.execute('''
                 UPDATE products
-                SET barcode = ?, name = ?, price = ?, quantity = ?, category = ?, cost = ?
+                SET barcode = ?, name = ?, price = ?, quantity = ?, category = ?, cost = ?, brand = ?, product_barcode = ?
                 WHERE id = ?
-            ''', (barcode, name, price, quantity, category, cost, product_id))
+            ''', (barcode, name, round_price(price), quantity, category, round_price(cost), brand, product_barcode, product_id))
             affected_rows = cursor.rowcount
             conn.commit()
             conn.close()
@@ -205,6 +319,68 @@ class Database:
         except Exception as e:
             return False
 
+    def get_all_categories(self):
+        """Get all distinct categories from products"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('SELECT DISTINCT category FROM products WHERE category IS NOT NULL ORDER BY category')
+        categories = [row[0] for row in cursor.fetchall()]
+        conn.close()
+        return categories
+
+    def get_all_brands(self):
+        """Get all distinct brands from products"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('SELECT DISTINCT brand FROM products WHERE brand IS NOT NULL ORDER BY brand')
+        brands = [row[0] for row in cursor.fetchall()]
+        conn.close()
+        return brands
+
+    def get_brands_by_category(self, category):
+        """Get all distinct brands for a specific category"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT DISTINCT brand
+            FROM products
+            WHERE category = ? AND brand IS NOT NULL
+            ORDER BY brand
+        ''', (category,))
+        brands = [row[0] for row in cursor.fetchall()]
+        conn.close()
+        return brands
+
+    def get_products_by_filters(self, category=None, brand=None, out_of_stock=False):
+        """Get products filtered by category, brand, and/or out-of-stock status"""
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+
+        query = '''
+            SELECT id, barcode, product_barcode, name, cost, price, quantity, category, brand
+            FROM products
+            WHERE 1=1
+        '''
+        params = []
+
+        if category:
+            query += ' AND category = ?'
+            params.append(category)
+
+        if brand:
+            query += ' AND brand = ?'
+            params.append(brand)
+
+        if out_of_stock:
+            query += ' AND quantity = 0'
+
+        query += ' ORDER BY name'
+
+        cursor.execute(query, params)
+        products = cursor.fetchall()
+        conn.close()
+        return products
+
     def clear_all_data(self):
         """Clear all data from database (products and sales)"""
         try:
@@ -265,17 +441,102 @@ class Database:
             'items': items
         }
 
+    def get_sales_by_date_range(self, start_date, end_date):
+        """Get all sales within date range
+
+        Args:
+            start_date: String in format "YYYY-MM-DD HH:MM:SS"
+            end_date: String in format "YYYY-MM-DD HH:MM:SS"
+
+        Returns:
+            List of tuples: (folio, product_name, category, brand, quantity, total, timestamp)
+        """
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT s.folio, p.name, p.category, p.brand, s.quantity, s.total, s.timestamp
+            FROM sales s
+            JOIN products p ON s.product_id = p.id
+            WHERE s.timestamp BETWEEN ? AND ?
+            ORDER BY s.timestamp DESC
+        ''', (start_date, end_date))
+        sales = cursor.fetchall()
+        conn.close()
+        return sales
+
+    def get_top_selling_products(self, start_date, end_date, limit=10):
+        """Get top N selling products by quantity sold in date range
+
+        Returns:
+            List of tuples: (product_name, category, brand, total_sold, total_revenue, transaction_count)
+        """
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT p.name, p.category, p.brand,
+                   SUM(s.quantity) as total_sold,
+                   SUM(s.total) as total_revenue,
+                   COUNT(DISTINCT s.folio) as transaction_count
+            FROM sales s
+            JOIN products p ON s.product_id = p.id
+            WHERE s.timestamp BETWEEN ? AND ?
+            GROUP BY s.product_id
+            ORDER BY total_sold DESC
+            LIMIT ?
+        ''', (start_date, end_date, limit))
+        products = cursor.fetchall()
+        conn.close()
+        return products
+
+    def get_sales_summary(self, start_date, end_date):
+        """Get summary statistics for date range
+
+        Returns:
+            Tuple: (total_transactions, total_items_sold, total_revenue)
+        """
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT COUNT(DISTINCT folio) as total_transactions,
+                   SUM(quantity) as total_items_sold,
+                   SUM(total) as total_revenue
+            FROM sales
+            WHERE timestamp BETWEEN ? AND ?
+        ''', (start_date, end_date))
+        summary = cursor.fetchone()
+        conn.close()
+        return summary if summary else (0, 0, 0.0)
+
+    def get_zero_stock_products(self):
+        """Get all products with quantity = 0
+
+        Returns:
+            List of tuples: (name, barcode, category, brand)
+        """
+        conn = sqlite3.connect(self.db_name)
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT name, barcode, category, brand
+            FROM products
+            WHERE quantity = 0
+            ORDER BY category, name
+        ''')
+        products = cursor.fetchall()
+        conn.close()
+        return products
+
 
 # POS Application
 class POSApplication:
     def __init__(self, root):
         self.root = root
-        self.root.title("Punto de venta Refaccionaria Pame")
+        self.root.title("Punto de venta PAME SUSPENSIONES")
         self.root.geometry("900x600")
         
         self.db = Database()
         self.cart = []
-        
+        self._init_output_paths()
+
         # Create notebook for tabs
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill='both', expand=True, padx=10, pady=10)
@@ -284,17 +545,50 @@ class POSApplication:
         self.create_pos_tab()
         self.create_inventory_tab()
         self.create_last_receipt_tab()
-    
+        self.create_reports_tab()
+
+        # Initialize daily report scheduler
+        self.schedule_daily_report()
+
+    def _init_output_paths(self):
+        """Initialize receipts directory on Desktop"""
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+
+        # Define receipts path on Desktop
+        self.receipts_dir = os.path.join(desktop, "recibos")
+        self.using_desktop_folder = True  # Track if using Desktop
+
+        # Create directory if it doesn't exist
+        try:
+            os.makedirs(self.receipts_dir, exist_ok=True)
+            # Verify folder is writable
+            if not os.path.exists(self.receipts_dir) or not os.access(self.receipts_dir, os.W_OK):
+                raise OSError("Folder not writable")
+        except OSError as e:
+            # Fallback to current directory if Desktop is not accessible
+            self.using_desktop_folder = False
+            self.receipts_dir = os.path.join(os.getcwd(), "receipts")
+            try:
+                os.makedirs(self.receipts_dir, exist_ok=True)
+            except OSError:
+                # Last resort: use temp directory
+                import tempfile
+                self.receipts_dir = os.path.join(tempfile.gettempdir(), "pos_receipts")
+                os.makedirs(self.receipts_dir, exist_ok=True)
+
+            # Log the fallback (don't show dialog during init)
+            print(f"WARNING: Using fallback receipts folder: {self.receipts_dir}")
+
     def create_pos_tab(self):
         """Create Point of Sale tab"""
         pos_frame = ttk.Frame(self.notebook)
-        self.notebook.add(pos_frame, text="Point of Sale")
+        self.notebook.add(pos_frame, text="Venta/Salida de Inventario")
         
         # Barcode scanner input
         input_frame = ttk.Frame(pos_frame)
         input_frame.pack(pady=10, padx=10, fill='x')
         
-        ttk.Label(input_frame, text="Escanéa el código de barras:", font=('Arial', 12)).pack(side='left', padx=5)
+        ttk.Label(input_frame, text="Escanéa el código de barras para vender/restar:", font=('Arial', 12)).pack(side='left', padx=5)
         self.barcode_entry = ttk.Entry(input_frame, font=('Arial', 12), width=30)
         self.barcode_entry.pack(side='left', padx=5)
         self.barcode_entry.bind('<Return>', self.scan_product)
@@ -310,12 +604,21 @@ class POSApplication:
         ttk.Label(cart_frame, text="Carrito de Compras", font=('Arial', 14, 'bold')).pack()
 
         # Cart tree view
-        columns = ('Producto', 'Precio', 'Cantidad')
+        columns = ('Código', 'Producto', 'Cantidad', 'Precio', 'Subtotal')
         self.cart_tree = ttk.Treeview(cart_frame, columns=columns, show='headings', height=15)
 
-        for col in columns:
-            self.cart_tree.heading(col, text=col)
-            self.cart_tree.column(col, width=150)
+        # Set column headings and widths
+        self.cart_tree.heading('Código', text='Código')
+        self.cart_tree.heading('Producto', text='Producto')
+        self.cart_tree.heading('Cantidad', text='Cantidad')
+        self.cart_tree.heading('Precio', text='Precio')
+        self.cart_tree.heading('Subtotal', text='Subtotal')
+
+        self.cart_tree.column('Código', width=100)
+        self.cart_tree.column('Producto', width=200)
+        self.cart_tree.column('Cantidad', width=100)
+        self.cart_tree.column('Precio', width=100)
+        self.cart_tree.column('Subtotal', width=100)
 
         self.cart_tree.pack(fill='both', expand=True)
 
@@ -340,16 +643,16 @@ class POSApplication:
     def create_inventory_tab(self):
         """Create Inventory Dashboard tab"""
         inv_frame = ttk.Frame(self.notebook)
-        self.notebook.add(inv_frame, text="Inventory Dashboard")
+        self.notebook.add(inv_frame, text="Entrada y Busqueda de Inventario")
 
-        ttk.Label(inv_frame, text="Inventory Dashboard",
+        ttk.Label(inv_frame, text="Inventario Pame",
                  font=('Arial', 14, 'bold')).pack(pady=10)
 
         # Barcode scanner input for inventory management
         inv_input_frame = ttk.Frame(inv_frame)
         inv_input_frame.pack(pady=10, padx=10, fill='x')
 
-        ttk.Label(inv_input_frame, text="Escanéa código de barras:", font=('Arial', 11)).pack(side='left', padx=5)
+        ttk.Label(inv_input_frame, text="Escanéa código para meter/sumar inventario:", font=('Arial', 11)).pack(side='left', padx=5)
         self.inv_barcode_entry = ttk.Entry(inv_input_frame, font=('Arial', 11), width=30)
         self.inv_barcode_entry.pack(side='left', padx=5)
         self.inv_barcode_entry.bind('<Return>', self.scan_product_inventory)
@@ -361,15 +664,39 @@ class POSApplication:
         search_frame = ttk.Frame(inv_frame)
         search_frame.pack(pady=10, padx=10, fill='x')
 
-        ttk.Label(search_frame, text="Buscar por Clave:", font=('Arial', 11)).pack(side='left', padx=5)
+        ttk.Label(search_frame, text="Buscar producto (Clave o Código de barras):", font=('Arial', 11)).pack(side='left', padx=5)
         self.search_entry = ttk.Entry(search_frame, font=('Arial', 11), width=30)
         self.search_entry.pack(side='left', padx=5)
         self.search_entry.bind('<Return>', lambda _: self.search_product())
 
         ttk.Button(search_frame, text="Buscar",
                   command=self.search_product).pack(side='left', padx=5)
-        ttk.Button(search_frame, text="Mostrar Todos",
-                  command=self.refresh_inventory).pack(side='left', padx=5)
+
+        # Filter frame
+        filter_frame = ttk.Frame(inv_frame)
+        filter_frame.pack(pady=5, padx=10, fill='x')
+
+        ttk.Label(filter_frame, text="Filtrar por:", font=('Arial', 11, 'bold')).pack(side='left', padx=5)
+
+        ttk.Label(filter_frame, text="Categoría:", font=('Arial', 10)).pack(side='left', padx=5)
+        self.category_filter = ttk.Combobox(filter_frame, font=('Arial', 10), width=15, state='readonly')
+        self.category_filter.pack(side='left', padx=5)
+        self.category_filter.bind('<<ComboboxSelected>>', self.on_category_changed)
+
+        ttk.Label(filter_frame, text="Marca:", font=('Arial', 10)).pack(side='left', padx=5)
+        self.brand_filter = ttk.Combobox(filter_frame, font=('Arial', 10), width=15, state='readonly')
+        self.brand_filter.pack(side='left', padx=5)
+
+        # Out of stock filter checkbox
+        self.out_of_stock_var = tk.BooleanVar()
+        ttk.Checkbutton(filter_frame, text="Sin Existencias",
+                       variable=self.out_of_stock_var,
+                       onvalue=True, offvalue=False).pack(side='left', padx=10)
+
+        ttk.Button(filter_frame, text="Aplicar Filtros",
+                  command=self.apply_filters).pack(side='left', padx=5)
+        ttk.Button(filter_frame, text="Limpiar Filtros",
+                  command=self.clear_filters).pack(side='left', padx=5)
 
         # Action buttons frame
         action_buttons_frame = ttk.Frame(inv_frame)
@@ -387,7 +714,7 @@ class POSApplication:
                   command=self.clear_database).pack(side='left', padx=5)
 
         # Inventory tree view
-        columns = ('ID', 'Clave', 'Descripción', 'Costo', 'Precio de venta', 'Cantidad', 'Categoría')
+        columns = ('ID', 'Código', 'Código de barras', 'Descripción', 'Costo', 'Precio de venta', 'Cantidad', 'Categoría', 'Marca')
         self.inv_tree = ttk.Treeview(inv_frame, columns=columns, show='headings', height=20)
 
         for col in columns:
@@ -396,6 +723,9 @@ class POSApplication:
                 self.inv_tree.column(col, width=200)
             else:
                 self.inv_tree.column(col, width=100)
+
+        # Configure tag for out-of-stock items (dark red)
+        self.inv_tree.tag_configure('out_of_stock', foreground='darkred')
 
         self.inv_tree.pack(fill='both', expand=True, padx=10, pady=10)
 
@@ -407,9 +737,9 @@ class POSApplication:
     def create_last_receipt_tab(self):
         """Create Last Receipt tab for viewing and printing the last sale"""
         receipt_frame = ttk.Frame(self.notebook)
-        self.notebook.add(receipt_frame, text="Último Ticket")
+        self.notebook.add(receipt_frame, text="Imprimir Ticket")
 
-        ttk.Label(receipt_frame, text="Último Ticket de Venta",
+        ttk.Label(receipt_frame, text="Imprimir Ticket de Venta",
                  font=('Arial', 14, 'bold')).pack(pady=15)
 
         # Buttons frame
@@ -444,22 +774,190 @@ class POSApplication:
         # Load the last receipt automatically
         self.root.after(100, self.load_last_receipt)
 
+    def create_reports_tab(self):
+        """Create reports tab with manual report generation"""
+        report_frame = ttk.Frame(self.notebook)
+        self.notebook.add(report_frame, text="Reportes")
+
+        # Title
+        ttk.Label(report_frame, text="Generación de Reportes",
+                 font=('Arial', 14, 'bold')).pack(pady=10)
+
+        # Instructions
+        instruction_text = "Generar reportes en PDF con resumen de ventas y productos sin stock."
+        ttk.Label(report_frame, text=instruction_text,
+                 font=('Arial', 10)).pack(pady=5)
+
+        # Date selection frame
+        date_frame = ttk.Frame(report_frame)
+        date_frame.pack(pady=10)
+
+        ttk.Label(date_frame, text="Fecha del reporte:",
+                 font=('Arial', 10)).pack(side='left', padx=5)
+
+        # Date entry (format: YYYY-MM-DD)
+        self.report_date_var = tk.StringVar()
+        from datetime import datetime
+        self.report_date_var.set(datetime.now().strftime('%Y-%m-%d'))
+
+        date_entry = ttk.Entry(date_frame, textvariable=self.report_date_var, width=15)
+        date_entry.pack(side='left', padx=5)
+
+        ttk.Label(date_frame, text="(formato: YYYY-MM-DD)",
+                 font=('Arial', 8, 'italic')).pack(side='left', padx=5)
+
+        # Buttons frame
+        button_frame = ttk.Frame(report_frame)
+        button_frame.pack(pady=20)
+
+        # Generate report button
+        ttk.Button(button_frame, text="Generar Reporte",
+                  command=self.manual_generate_report).pack(side='left', padx=10)
+
+        # Today button (shortcut)
+        ttk.Button(button_frame, text="Reporte de Hoy",
+                  command=self.generate_today_report).pack(side='left', padx=10)
+
+        # Yesterday button (shortcut)
+        ttk.Button(button_frame, text="Reporte de Ayer",
+                  command=self.generate_yesterday_report).pack(side='left', padx=10)
+
+        # Status label
+        self.report_status_label = ttk.Label(report_frame, text="",
+                                            font=('Arial', 10, 'italic'))
+        self.report_status_label.pack(pady=10)
+
+    def manual_generate_report(self):
+        """Generate report for user-specified date"""
+        from datetime import datetime
+
+        try:
+            # Parse date from entry
+            date_str = self.report_date_var.get()
+            report_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+
+            # Generate report
+            self.report_status_label.config(text="Generando reporte...")
+            self.root.update()
+
+            filename = self.generate_sales_report_pdf(report_date)
+
+            if filename:
+                self.report_status_label.config(text=f"✓ Reporte generado: {filename}")
+                messagebox.showinfo("Éxito", f"Reporte generado exitosamente:\n{filename}")
+
+                # Open folder
+                import os
+                os.startfile(os.path.dirname(os.path.abspath(filename)))
+            else:
+                self.report_status_label.config(text="✗ Error al generar reporte")
+
+        except ValueError:
+            messagebox.showerror("Error", "Formato de fecha inválido. Use: YYYY-MM-DD")
+            self.report_status_label.config(text="✗ Formato de fecha inválido")
+        except Exception as e:
+            messagebox.showerror("Error", f"Error al generar reporte: {e}")
+            self.report_status_label.config(text=f"✗ Error: {e}")
+
+    def generate_today_report(self):
+        """Generate report for today"""
+        from datetime import datetime
+        self.report_date_var.set(datetime.now().strftime('%Y-%m-%d'))
+        self.manual_generate_report()
+
+    def generate_yesterday_report(self):
+        """Generate report for yesterday"""
+        from datetime import datetime, timedelta
+        yesterday = datetime.now() - timedelta(days=1)
+        self.report_date_var.set(yesterday.strftime('%Y-%m-%d'))
+        self.manual_generate_report()
+
     def scan_product(self, event):
-        """Handle barcode scan in POS tab - Add to cart directly"""
+        """Handle barcode scan in POS tab - Add to cart with partial matching support"""
         barcode = self.barcode_entry.get().strip()
 
         if not barcode:
             return
 
-        product = self.db.get_product_by_barcode(barcode)
-
+        # 1. Try exact Código de barras match
+        product = self.db.get_product_by_product_barcode(barcode)
         if product:
-            product_id, barcode_val, name, cost, price, quantity, category = product
+            self.add_product_to_cart(product)
+            self.barcode_entry.delete(0, tk.END)
+            self.barcode_entry.focus()
+            return
 
-            # Add to cart if in stock (no dialogs/popups)
+        # 2. Try exact Clave match
+        product = self.db.get_product_by_barcode(barcode)
+        if product:
+            self.add_product_to_cart(product)
+            self.barcode_entry.delete(0, tk.END)
+            self.barcode_entry.focus()
+            return
+
+        # 3. Try partial Clave match
+        products = self.db.search_products_by_clave_partial(barcode)
+        if products:
+            if len(products) == 1:
+                # Auto-select if only one match
+                self.add_product_to_cart(products[0])
+            else:
+                # Show selection dialog for multiple matches
+                self.show_product_selection_dialog(products, barcode, self.add_product_to_cart)
+            self.barcode_entry.delete(0, tk.END)
+            self.barcode_entry.focus()
+            return
+
+        # 4. Try partial Código de barras match
+        products = self.db.search_products_by_barcode_partial(barcode)
+        if products:
+            if len(products) == 1:
+                # Auto-select if only one match
+                self.add_product_to_cart(products[0])
+            else:
+                # Show selection dialog for multiple matches
+                self.show_product_selection_dialog(products, barcode, self.add_product_to_cart)
+            self.barcode_entry.delete(0, tk.END)
+            self.barcode_entry.focus()
+            return
+
+        # 5. Not found
+        messagebox.showerror("Error", f"Producto con código '{barcode}' no encontrado!")
+        self.barcode_entry.delete(0, tk.END)
+        self.barcode_entry.focus()
+
+    def add_product_to_cart(self, product):
+        """Helper method to add a product to the cart"""
+        product_id, barcode_val, product_barcode_val, name, cost, price, quantity, category, brand = product
+
+        # Check if product already exists in cart
+        existing_item = None
+        for item in self.cart:
+            if item['id'] == product_id:
+                existing_item = item
+                break
+
+        if existing_item:
+            # Product exists in cart - calculate new total quantity
+            new_quantity = existing_item['quantity'] + 1
+
+            # Validate against available stock
+            if new_quantity > quantity:
+                messagebox.showwarning(
+                    "Stock Insuficiente",
+                    f"Solo hay {quantity} unidades disponibles de '{name}'"
+                )
+                return
+
+            # Update quantity if validation passes
+            existing_item['quantity'] = new_quantity
+            self.update_cart_display()
+        else:
+            # New product - check if stock is available
             if quantity > 0:
                 self.cart.append({
                     'id': product_id,
+                    'barcode': barcode_val,
                     'name': name,
                     'price': price,
                     'quantity': 1
@@ -467,28 +965,113 @@ class POSApplication:
                 self.update_cart_display()
             else:
                 messagebox.showwarning("Agotado", f"'{name}' está agotado!")
-        else:
-            messagebox.showerror("Error", f"Producto con código '{barcode}' no encontrado!")
 
-        self.barcode_entry.delete(0, tk.END)
-        self.barcode_entry.focus()
-    
+    def show_product_selection_dialog(self, products, search_term, callback):
+        """Display dialog to select from multiple matching products"""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Seleccionar Producto")
+        dialog.geometry("600x400")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        ttk.Label(dialog, text=f"Múltiples productos encontrados para '{search_term}'",
+                 font=('Arial', 12, 'bold')).pack(pady=15)
+
+        # Create frame for product list
+        list_frame = ttk.Frame(dialog)
+        list_frame.pack(pady=10, padx=20, fill='both', expand=True)
+
+        # Create listbox with scrollbar
+        scrollbar = ttk.Scrollbar(list_frame)
+        scrollbar.pack(side='right', fill='y')
+
+        # Use a Treeview for better display
+        columns = ('Clave', 'Nombre', 'Marca', 'Precio', 'Stock', 'Código de barras')
+        product_tree = ttk.Treeview(list_frame, columns=columns, show='headings',
+                                    yscrollcommand=scrollbar.set, height=10)
+
+        # Configure column headings
+        product_tree.heading('Clave', text='Clave')
+        product_tree.heading('Nombre', text='Nombre')
+        product_tree.heading('Marca', text='Marca')
+        product_tree.heading('Precio', text='Precio')
+        product_tree.heading('Stock', text='Stock')
+        product_tree.heading('Código de barras', text='Código de barras')
+
+        # Configure column widths
+        product_tree.column('Clave', width=100)
+        product_tree.column('Nombre', width=150)
+        product_tree.column('Marca', width=100)
+        product_tree.column('Precio', width=80)
+        product_tree.column('Stock', width=60)
+        product_tree.column('Código de barras', width=110)
+
+        scrollbar.config(command=product_tree.yview)
+        product_tree.pack(fill='both', expand=True)
+
+        # Insert products into tree
+        product_map = {}  # Map tree item IDs to products
+        for product in products:
+            product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = product
+            item_id = product_tree.insert('', 'end', values=(
+                barcode,
+                name,
+                brand,
+                f"${price:.1f}",
+                quantity,
+                product_barcode if product_barcode else "N/A"
+            ))
+            product_map[item_id] = product
+
+        # Select first item by default
+        first_item = product_tree.get_children()[0] if product_tree.get_children() else None
+        if first_item:
+            product_tree.selection_set(first_item)
+            product_tree.focus(first_item)
+
+        # Double-click to select
+        def on_double_click(event):
+            select_product()
+
+        product_tree.bind('<Double-1>', on_double_click)
+
+        # Buttons frame
+        button_frame = ttk.Frame(dialog)
+        button_frame.pack(pady=15)
+
+        def select_product():
+            selection = product_tree.selection()
+            if selection:
+                selected_product = product_map[selection[0]]
+                dialog.destroy()
+                callback(selected_product)
+            else:
+                messagebox.showwarning("Sin Selección", "Por favor seleccione un producto")
+
+        ttk.Button(button_frame, text="Seleccionar", command=select_product).pack(side='left', padx=5)
+        ttk.Button(button_frame, text="Cancelar", command=dialog.destroy).pack(side='left', padx=5)
+
+        # Bind Enter key to select
+        dialog.bind('<Return>', lambda e: select_product())
+        dialog.bind('<Escape>', lambda e: dialog.destroy())
+
     def update_cart_display(self):
         """Update cart tree view"""
         self.cart_tree.delete(*self.cart_tree.get_children())
-        
+
         total = 0
         for item in self.cart:
             subtotal = item['price'] * item['quantity']
             total += subtotal
             self.cart_tree.insert('', 'end', values=(
+                item['barcode'],
                 item['name'],
-                f"${item['price']:.2f}",
                 item['quantity'],
-                f"${subtotal:.2f}"
+                f"${item['price']:.1f}",
+                f"${subtotal:.1f}"
             ))
-        
-        self.total_label.config(text=f"Total: ${total:.2f}")
+
+        self.total_label.config(text=f"Total: ${total:.1f}")
     
     def clear_cart(self):
         """Clear the shopping cart"""
@@ -512,24 +1095,38 @@ class POSApplication:
 
         # Create edit dialog
         dialog = tk.Toplevel(self.root)
-        dialog.title("Editar Cantidad")
-        dialog.geometry("350x200")
+        dialog.title("Editar Producto")
+        dialog.geometry("400x400")
         dialog.transient(self.root)
         dialog.grab_set()
 
-        ttk.Label(dialog, text="Editar Cantidad del Producto",
+        ttk.Label(dialog, text="Editar Producto",
                  font=('Arial', 12, 'bold')).pack(pady=15)
 
         # Product info
         info_frame = ttk.Frame(dialog)
         info_frame.pack(pady=10)
 
+        ttk.Label(info_frame, text=f"Código: {cart_item['barcode']}",
+                 font=('Arial', 10)).pack()
         ttk.Label(info_frame, text=f"Producto: {cart_item['name']}",
                  font=('Arial', 10)).pack()
-        ttk.Label(info_frame, text=f"Precio: ${cart_item['price']:.2f}",
-                 font=('Arial', 10)).pack()
+
+        # Price editing
+        price_frame = ttk.Frame(info_frame)
+        price_frame.pack(pady=5)
+        ttk.Label(price_frame, text="Precio unitario: $",
+                 font=('Arial', 10)).pack(side='left')
+        price_var = tk.StringVar(value=str(cart_item['price']))
+        price_entry = ttk.Entry(price_frame, textvariable=price_var, width=10, font=('Arial', 10))
+        price_entry.pack(side='left', padx=5)
+
         ttk.Label(info_frame, text=f"Cantidad actual: {cart_item['quantity']}",
                  font=('Arial', 10)).pack(pady=5)
+
+        # Visual indicator for price editing
+        ttk.Label(info_frame, text="(Edite el precio para aplicar descuentos especiales)",
+                 font=('Arial', 8, 'italic')).pack()
 
         # Quantity entry
         entry_frame = ttk.Frame(dialog)
@@ -544,10 +1141,20 @@ class POSApplication:
 
         def save_quantity():
             try:
+                # Validate quantity
                 new_qty = int(qty_entry.get().strip())
                 if new_qty <= 0:
                     messagebox.showerror("Error", "La cantidad debe ser mayor a 0")
                     return
+
+                # Validate and round price
+                new_price = float(price_var.get().strip())
+                if new_price <= 0:
+                    messagebox.showerror("Error", "El precio debe ser mayor a 0")
+                    return
+
+                # Round to 1 decimal place (consistent with price rounding feature)
+                new_price = round_price(new_price)
 
                 # Check stock availability
                 product_id = cart_item['id']
@@ -562,13 +1169,14 @@ class POSApplication:
                                          f"Solo hay {stock} unidades disponibles")
                     return
 
-                # Update cart
+                # Update cart with both quantity and price
                 self.cart[item_index]['quantity'] = new_qty
+                self.cart[item_index]['price'] = new_price
                 self.update_cart_display()
                 dialog.destroy()
 
             except ValueError:
-                messagebox.showerror("Error", "Ingrese un número válido")
+                messagebox.showerror("Error", "Ingrese números válidos")
 
         # Buttons
         button_frame = ttk.Frame(dialog)
@@ -617,12 +1225,12 @@ class POSApplication:
         if not values:
             return
 
-        product_id, barcode, name, cost, price, quantity, category = values
+        product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = values
 
         # Create edit dialog
         dialog = tk.Toplevel(self.root)
         dialog.title("Editar Producto")
-        dialog.geometry("450x450")
+        dialog.geometry("450x500")
         dialog.transient(self.root)
         dialog.grab_set()
 
@@ -634,12 +1242,14 @@ class POSApplication:
         form_frame.pack(pady=10, padx=20, fill='both', expand=True)
 
         fields = [
-            ("Código de Barras:", "barcode", str(barcode)),
+            ("Clave (Código Interno):", "barcode", str(barcode)),
+            ("Código de barras:", "product_barcode", str(product_barcode)),
             ("Nombre del Producto:", "name", str(name)),
             ("Costo ($):", "cost", str(cost)),
             ("Precio de Venta ($):", "price", str(price)),
             ("Cantidad:", "quantity", str(quantity)),
-            ("Categoría:", "category", str(category))
+            ("Categoría:", "category", str(category)),
+            ("Marca:", "brand", str(brand))
         ]
 
         entries = {}
@@ -660,11 +1270,13 @@ class POSApplication:
 
         def save_product():
             new_barcode = entries['barcode'].get().strip()
+            new_product_barcode = entries['product_barcode'].get().strip()
             new_name = entries['name'].get().strip()
             new_cost_str = entries['cost'].get().strip() or "0"
             new_price_str = entries['price'].get().strip()
             new_quantity_str = entries['quantity'].get().strip()
             new_category = entries['category'].get().strip() or "General"
+            new_brand = entries['brand'].get().strip() or "General"
 
             if not all([new_barcode, new_name, new_price_str, new_quantity_str]):
                 messagebox.showerror("Error", "Por favor complete todos los campos requeridos!")
@@ -692,7 +1304,7 @@ class POSApplication:
                 return
 
             # Update database
-            if self.db.update_product(int(product_id), new_barcode, new_name, new_price, new_quantity, new_category, new_cost):
+            if self.db.update_product(int(product_id), new_barcode, new_name, new_price, new_quantity, new_category, new_cost, new_brand, new_product_barcode):
                 messagebox.showinfo("Actualizado",
                                   f"Producto '{new_name}' actualizado exitosamente")
                 self.refresh_inventory()
@@ -700,7 +1312,7 @@ class POSApplication:
             else:
                 messagebox.showerror("Error",
                                    "No se pudo actualizar el producto.\n"
-                                   "El código de barras puede ya existir en otro producto.")
+                                   "La clave puede ya existir en otro producto.")
 
         # Buttons frame
         button_frame = ttk.Frame(dialog)
@@ -749,7 +1361,7 @@ class POSApplication:
         # Store for printing/copying
         self.current_receipt_content = receipt_text
 
-        messagebox.showinfo("Cargado", f"Ticket {last_sale['folio']} cargado exitosamente")
+        # Last receipt loaded silently (removed startup popup)
 
     def print_last_receipt(self):
         """Save/print the currently displayed receipt as PDF"""
@@ -759,8 +1371,6 @@ class POSApplication:
 
         try:
             import os
-            if not os.path.exists('receipts'):
-                os.makedirs('receipts')
 
             # Get last sale data to reconstruct PDF
             last_sale = self.db.get_last_sale_by_folio()
@@ -782,15 +1392,38 @@ class POSApplication:
                 total += item_total
 
             folio = last_sale['folio']
-            pdf_filename = f"receipts/ticket_{folio}_reprint_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+            pdf_filename = os.path.join(self.receipts_dir, f"ticket_{folio}_reprint_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
 
             # Generate PDF
             self.generate_receipt_pdf(folio, cart_items, total, pdf_filename)
 
+            # Verify file was created
+            if not os.path.exists(pdf_filename):
+                raise FileNotFoundError(f"PDF file was not created: {pdf_filename}")
+
+            # Get user-friendly location description
+            if self.using_desktop_folder:
+                location_desc = "Escritorio\\recibos"
+            else:
+                location_desc = "Carpeta del programa\\receipts"
+
             messagebox.showinfo("Guardado",
                               f"Ticket PDF guardado exitosamente!\n\n"
-                              f"Archivo: {pdf_filename}\n\n"
+                              f"Ubicación: {location_desc}\n"
+                              f"Ruta completa: {os.path.abspath(self.receipts_dir)}\n"
+                              f"Archivo: {os.path.basename(pdf_filename)}\n\n"
                               f"Para imprimir, abra el archivo PDF.")
+
+            # Ask if user wants to open the folder
+            result = messagebox.askyesno(
+                "Abrir Carpeta",
+                "¿Desea abrir la carpeta de recibos?"
+            )
+            if result:
+                import subprocess
+                # Open folder in Windows Explorer
+                subprocess.Popen(f'explorer /select,"{os.path.abspath(pdf_filename)}"')
+
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo guardar el ticket PDF:\n{str(e)}")
 
@@ -830,10 +1463,10 @@ class POSApplication:
             receipt_lines.append("")  # Blank line before each product
             receipt_lines.append(f"Producto: {name}")
             receipt_lines.append(f"Cantidad: {qty}")
-            receipt_lines.append(f"Precio: ${price:.2f}")
+            receipt_lines.append(f"Precio: ${price:.1f}")
 
         # Total
-        receipt_lines.append(f"TOTAL: ${total:.2f}")
+        receipt_lines.append(f"TOTAL: ${total:.1f}")
         receipt_lines.append("")
 
         # Footer
@@ -889,13 +1522,13 @@ class POSApplication:
 
             add_left_text(f'Producto: {name}', 10)
             add_left_text(f'Cantidad: {qty}', 10)
-            add_left_text(f'Precio: ${price:.2f}', 10)
+            add_left_text(f'Precio: ${price:.1f}', 10)
             pdf.ln(0.5)
 
         # Total
         pdf.ln(1)
         add_left_text('=' * 32, 8)
-        add_left_text(f'TOTAL: ${total:.2f}', 10)
+        add_left_text(f'TOTAL: ${total:.1f}', 10)
         add_left_text('=' * 32, 8)
 
         # Footer
@@ -903,6 +1536,121 @@ class POSApplication:
         add_left_text('Gracias por su compra!', 8)
 
         # Save PDF
+        pdf.output(filename)
+
+        return filename
+
+    def generate_sales_report_pdf(self, report_date=None):
+        """Generate daily sales report PDF
+
+        Args:
+            report_date: datetime.date object (defaults to today)
+
+        Returns:
+            str: Path to generated PDF file, or None if error
+        """
+        import os
+        from datetime import datetime, timedelta
+
+        # Default to today if no date specified
+        if report_date is None:
+            report_date = datetime.now().date()
+
+        # Create reports directory if it doesn't exist
+        if not os.path.exists('reports'):
+            os.makedirs('reports')
+
+        # Define date range for report (full day)
+        start_datetime = f"{report_date} 00:00:00"
+        end_datetime = f"{report_date} 23:59:59"
+
+        # Get data from database
+        try:
+            top_products = self.db.get_top_selling_products(start_datetime, end_datetime, limit=10)
+            sales_summary = self.db.get_sales_summary(start_datetime, end_datetime)
+            zero_stock = self.db.get_zero_stock_products()
+        except Exception as e:
+            messagebox.showerror("Error", f"Error querying database: {e}")
+            return None
+
+        # Create PDF (A4 size for full report, not thermal)
+        pdf = FPDF(orientation='P', unit='mm', format='A4')
+        pdf.add_page()
+        pdf.set_margins(15, 15, 15)
+
+        # Helper function for text
+        def add_text(text, font='Arial', size=10, style='', align='L'):
+            pdf.set_font(font, style, size)
+            pdf.cell(0, 6, text, 0, 1, align)
+
+        # Report Header
+        add_text("REPORTE DIARIO DE VENTAS", 'Arial', 16, 'B', 'C')
+        pdf.ln(2)
+        add_text(f"Fecha: {report_date.strftime('%d/%m/%Y')}", 'Arial', 12, '', 'C')
+        pdf.ln(5)
+
+        # Sales Summary Section
+        add_text("RESUMEN DE VENTAS", 'Arial', 14, 'B')
+        pdf.ln(2)
+        total_trans, total_items, total_revenue = sales_summary
+        add_text(f"Total de transacciones: {total_trans or 0}")
+        add_text(f"Total de productos vendidos: {total_items or 0}")
+        add_text(f"Ingresos totales: ${total_revenue or 0:.1f}")
+        pdf.ln(5)
+
+        # Top Selling Products Section
+        add_text("TOP 10 PRODUCTOS MAS VENDIDOS", 'Arial', 14, 'B')
+        pdf.ln(2)
+
+        if top_products:
+            # Table header
+            pdf.set_fill_color(200, 200, 200)
+            pdf.set_font('Arial', 'B', 9)
+            pdf.cell(80, 6, 'Producto', 1, 0, 'L', True)
+            pdf.cell(30, 6, 'Unidades', 1, 0, 'C', True)
+            pdf.cell(35, 6, 'Ingresos', 1, 0, 'C', True)
+            pdf.cell(35, 6, 'Transacciones', 1, 1, 'C', True)
+
+            # Table rows
+            pdf.set_font('Arial', '', 8)
+            for product in top_products:
+                name, category, brand, total_sold, total_rev, trans_count = product
+                pdf.cell(80, 6, name[:35], 1, 0, 'L')
+                pdf.cell(30, 6, str(int(total_sold)), 1, 0, 'C')
+                pdf.cell(35, 6, f"${total_rev:.1f}", 1, 0, 'C')
+                pdf.cell(35, 6, str(trans_count), 1, 1, 'C')
+        else:
+            add_text("No hay ventas registradas para esta fecha.", 'Arial', 10, 'I')
+
+        pdf.ln(5)
+
+        # Zero Stock Section
+        add_text("PRODUCTOS SIN STOCK", 'Arial', 14, 'B')
+        pdf.ln(2)
+
+        if zero_stock:
+            pdf.set_fill_color(200, 200, 200)
+            pdf.set_font('Arial', 'B', 9)
+            pdf.cell(80, 6, 'Producto', 1, 0, 'L', True)
+            pdf.cell(50, 6, 'Codigo', 1, 0, 'L', True)
+            pdf.cell(50, 6, 'Categoria', 1, 1, 'L', True)
+
+            pdf.set_font('Arial', '', 8)
+            for product in zero_stock:
+                name, barcode, category, brand = product
+                pdf.cell(80, 6, name[:35], 1, 0, 'L')
+                pdf.cell(50, 6, barcode[:20], 1, 0, 'L')
+                pdf.cell(50, 6, (category or '')[:20], 1, 1, 'L')
+        else:
+            add_text("No hay productos sin stock.", 'Arial', 10, 'I')
+
+        # Footer
+        pdf.ln(10)
+        pdf.set_font('Arial', 'I', 8)
+        pdf.cell(0, 6, f"Generado: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}", 0, 1, 'C')
+
+        # Save PDF
+        filename = f"reports/Reporte_{report_date.strftime('%Y-%m-%d')}.pdf"
         pdf.output(filename)
 
         return filename
@@ -945,21 +1693,53 @@ class POSApplication:
         def print_receipt():
             """Save receipt as PDF"""
             try:
-                # Create receipts folder if it doesn't exist
                 import os
-                if not os.path.exists('receipts'):
-                    os.makedirs('receipts')
+                import subprocess
+
+                # Show warning if not using Desktop folder (first time only)
+                if not hasattr(self, '_folder_warning_shown'):
+                    self._folder_warning_shown = True
+                    if not self.using_desktop_folder:
+                        messagebox.showwarning(
+                            "Ubicación de Recibos",
+                            f"NOTA: Los recibos se están guardando en:\n\n"
+                            f"{os.path.abspath(self.receipts_dir)}\n\n"
+                            f"No se pudo acceder a la carpeta del Escritorio.\n"
+                            f"Los recibos estarán en la carpeta del programa."
+                        )
 
                 # Generate PDF filename
-                pdf_filename = f"receipts/ticket_{folio}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+                pdf_filename = os.path.join(self.receipts_dir, f"ticket_{folio}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
 
                 # Generate PDF
                 self.generate_receipt_pdf(folio, cart_items, total, pdf_filename)
 
+                # Verify file was created
+                if not os.path.exists(pdf_filename):
+                    raise FileNotFoundError(f"PDF file was not created: {pdf_filename}")
+
+                # Get user-friendly location description
+                if self.using_desktop_folder:
+                    location_desc = "Escritorio\\recibos"
+                else:
+                    location_desc = "Carpeta del programa\\receipts"
+
                 messagebox.showinfo("Éxito",
                                   f"Ticket PDF guardado exitosamente!\n\n"
-                                  f"Archivo: {pdf_filename}\n\n"
+                                  f"Ubicación: {location_desc}\n"
+                                  f"Ruta completa: {os.path.abspath(self.receipts_dir)}\n"
+                                  f"Archivo: {os.path.basename(pdf_filename)}\n\n"
                                   f"Para imprimir, abra el archivo PDF.")
+
+                # Ask if user wants to open the folder
+                result = messagebox.askyesno(
+                    "Abrir Carpeta",
+                    "¿Desea abrir la carpeta de recibos?"
+                )
+                if result:
+                    # Open folder in Windows Explorer
+                    subprocess.Popen(f'explorer /select,"{os.path.abspath(pdf_filename)}"')
+
                 preview_dialog.destroy()
             except Exception as e:
                 messagebox.showerror("Error", f"No se pudo guardar el ticket PDF:\n{str(e)}")
@@ -1017,7 +1797,7 @@ class POSApplication:
             messagebox.showinfo("Venta Completada",
                               f"Venta procesada exitosamente!\n\n"
                               f"Folio: {folio}\n"
-                              f"Total: ${total:.2f}")
+                              f"Total: ${total:.1f}")
 
             # Clear cart and refresh inventory
             self.clear_cart()
@@ -1034,34 +1814,169 @@ class POSApplication:
 
         products = self.db.get_all_products()
         for product in products:
-            self.inv_tree.insert('', 'end', values=product)
+            # Format prices to 1 decimal place for display
+            product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = product
+            formatted = (product_id, barcode, product_barcode, name, f"{cost:.1f}", f"{price:.1f}", quantity, category, brand)
+
+            # Highlight out-of-stock items in dark red
+            if quantity == 0:
+                self.inv_tree.insert('', 'end', values=formatted, tags=('out_of_stock',))
+            else:
+                self.inv_tree.insert('', 'end', values=formatted)
+
+        # Refresh filter dropdowns
+        self.refresh_filter_dropdowns()
+
+    def refresh_filter_dropdowns(self):
+        """Refresh the category and brand filter dropdowns"""
+        # Get all categories
+        categories = self.db.get_all_categories()
+
+        # Update category filter
+        self.category_filter['values'] = [''] + categories
+        if not self.category_filter.get() or self.category_filter.get() not in categories:
+            self.category_filter.set('')
+
+        # Update brand filter based on selected category
+        selected_category = self.category_filter.get().strip()
+        if selected_category:
+            brands = self.db.get_brands_by_category(selected_category)
+        else:
+            brands = self.db.get_all_brands()
+
+        self.brand_filter['values'] = [''] + brands
+        if not self.brand_filter.get() or self.brand_filter.get() not in brands:
+            self.brand_filter.set('')
+
+    def on_category_changed(self, event=None):
+        """Handle category dropdown selection change to update brand filter"""
+        selected_category = self.category_filter.get().strip()
+
+        # Get current brand selection
+        current_brand = self.brand_filter.get()
+
+        if selected_category:
+            # Get brands for the selected category only
+            brands = self.db.get_brands_by_category(selected_category)
+
+            # Update brand dropdown with filtered brands
+            self.brand_filter['values'] = [''] + brands
+
+            # Clear brand selection if current brand not in filtered list
+            if current_brand not in brands:
+                self.brand_filter.set('')
+        else:
+            # No category selected - show all brands
+            brands = self.db.get_all_brands()
+            self.brand_filter['values'] = [''] + brands
+            # Keep current brand selection if it's still valid
+            if current_brand not in brands:
+                self.brand_filter.set('')
+
+    def apply_filters(self):
+        """Apply category, brand, and out-of-stock filters to inventory display"""
+        category = self.category_filter.get().strip()
+        brand = self.brand_filter.get().strip()
+        out_of_stock = self.out_of_stock_var.get()
+
+        # Clear current display
+        self.inv_tree.delete(*self.inv_tree.get_children())
+
+        # Get filtered products
+        if category or brand or out_of_stock:
+            products = self.db.get_products_by_filters(
+                category=category if category else None,
+                brand=brand if brand else None,
+                out_of_stock=out_of_stock
+            )
+        else:
+            products = self.db.get_all_products()
+
+        # Display filtered products
+        for product in products:
+            # Format prices to 1 decimal place for display
+            product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = product
+            formatted = (product_id, barcode, product_barcode, name, f"{cost:.1f}", f"{price:.1f}", quantity, category, brand)
+
+            # Highlight out-of-stock items in dark red
+            if quantity == 0:
+                self.inv_tree.insert('', 'end', values=formatted, tags=('out_of_stock',))
+            else:
+                self.inv_tree.insert('', 'end', values=formatted)
+
+    def clear_filters(self):
+        """Clear all filters and show all products"""
+        self.category_filter.set('')
+        self.brand_filter.set('')
+        self.out_of_stock_var.set(False)
+        self.refresh_inventory()
 
     def search_product(self):
-        """Search for a product by Clave (barcode) and display in inventory tree"""
+        """Search for a product by Clave or Código de barras with partial matching"""
         search_term = self.search_entry.get().strip()
 
+        # If no search term, apply filters instead
         if not search_term:
-            messagebox.showwarning("Búsqueda Vacía", "Por favor ingrese una Clave para buscar")
+            self.apply_filters()
             return
 
         # Clear current inventory display
         self.inv_tree.delete(*self.inv_tree.get_children())
 
-        # Search for product
-        product = self.db.get_product_by_barcode(search_term)
+        # Collect all matches from different search methods
+        all_products = []
 
+        # 1. Try exact Código de barras match
+        product = self.db.get_product_by_product_barcode(search_term)
         if product:
-            # Display the found product
-            self.inv_tree.insert('', 'end', values=product)
+            all_products.append(product)
 
-            # Select the item
+        # 2. Try exact Clave match
+        product = self.db.get_product_by_barcode(search_term)
+        if product and product not in all_products:
+            all_products.append(product)
+
+        # 3. Try partial Clave match
+        products = self.db.search_products_by_clave_partial(search_term)
+        for p in products:
+            if p not in all_products:
+                all_products.append(p)
+
+        # 4. Try partial Código de barras match
+        products = self.db.search_products_by_barcode_partial(search_term)
+        for p in products:
+            if p not in all_products:
+                all_products.append(p)
+
+        if all_products:
+            # Display ALL matching products in the tree
+            for product in all_products:
+                product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = product
+                formatted = (product_id, barcode, product_barcode, name, f"{cost:.1f}", f"{price:.1f}", quantity, category, brand)
+
+                # Highlight out-of-stock items in dark red
+                if quantity == 0:
+                    self.inv_tree.insert('', 'end', values=formatted, tags=('out_of_stock',))
+                else:
+                    self.inv_tree.insert('', 'end', values=formatted)
+
+            # Select the first item
             items = self.inv_tree.get_children()
             if items:
                 self.inv_tree.selection_set(items[0])
                 self.inv_tree.focus(items[0])
+
+            # Show how many products were found
+            if len(all_products) == 1:
+                messagebox.showinfo("Producto Encontrado",
+                                  f"1 producto encontrado")
+            else:
+                messagebox.showinfo("Productos Encontrados",
+                                  f"{len(all_products)} productos encontrados para '{search_term}'")
         else:
             messagebox.showinfo("No Encontrado",
-                              f"No se encontró ningún producto con la Clave: '{search_term}'")
+                              f"No se encontró ningún producto con: '{search_term}'\n"
+                              f"(Búsqueda exacta y parcial en Clave y Código de barras)")
             # Refresh to show all products again
             self.refresh_inventory()
 
@@ -1079,7 +1994,7 @@ class POSApplication:
         if not values:
             return
 
-        product_id, barcode, name, cost, price, quantity, category = values
+        product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = values
 
         # Confirm deletion
         result = messagebox.askyesno("Confirmar Eliminación",
@@ -1118,8 +2033,8 @@ class POSApplication:
             # Validate headers (assuming first row contains headers)
             headers = [cell.value for cell in sheet[1]]
 
-            # Expected columns: CLAVE, DESCRIPCION, COSTO, P/VENTA, CANTIDAD
-            # Map to our database fields: barcode, name, cost, price, quantity
+            # Expected columns: CLAVE, DESCRIPCION, COSTO, P/VENTA, CANTIDAD, CATEGORIA (optional), MARCA (optional), CODIGO DE BARRAS (optional)
+            # Map to our database fields: barcode, name, cost, price, quantity, category, brand, product_barcode
 
             imported_count = 0
             updated_count = 0
@@ -1138,6 +2053,9 @@ class POSApplication:
                     costo_str = str(row[2]).strip() if row[2] else "0"
                     precio_str = str(row[3]).strip() if row[3] else None
                     cantidad_str = str(row[4]).strip() if row[4] else "0"
+                    categoria = str(row[5]).strip() if len(row) > 5 and row[5] else "General"
+                    marca = str(row[6]).strip() if len(row) > 6 and row[6] else "General"
+                    codigo_barras = str(row[7]).strip() if len(row) > 7 and row[7] else ""
 
                     # Validate required fields
                     if not clave or not descripcion or not precio_str:
@@ -1148,8 +2066,8 @@ class POSApplication:
                     # Parse numeric values
                     try:
                         # Clean currency symbols and convert
-                        costo = float(costo_str.replace('$', '').replace(',', '').strip())
-                        precio = float(precio_str.replace('$', '').replace(',', '').strip())
+                        costo = round_price(costo_str.replace('$', '').replace(',', '').strip())
+                        precio = round_price(precio_str.replace('$', '').replace(',', '').strip())
                         cantidad = int(float(cantidad_str))
                     except (ValueError, AttributeError):
                         errors.append(f"Fila {row_idx}: Valores numéricos inválidos")
@@ -1168,14 +2086,14 @@ class POSApplication:
                     if existing_product:
                         # Update existing product
                         product_id = existing_product[0]
-                        if self.db.update_product(product_id, clave, descripcion, precio, cantidad, "General", costo):
+                        if self.db.update_product(product_id, clave, descripcion, precio, cantidad, categoria, costo, marca, codigo_barras):
                             updated_count += 1
                         else:
                             errors.append(f"Fila {row_idx}: Error al actualizar producto '{descripcion}'")
                             error_count += 1
                     else:
                         # Add new product
-                        if self.db.add_product(clave, descripcion, precio, cantidad, "General", costo):
+                        if self.db.add_product(clave, descripcion, precio, cantidad, categoria, costo, marca, codigo_barras):
                             imported_count += 1
                         else:
                             errors.append(f"Fila {row_idx}: Error al importar producto '{descripcion}'")
@@ -1245,7 +2163,7 @@ class POSApplication:
             messagebox.showerror("Error de Importación",
                                f"No se pudo importar el archivo:\n{str(e)}\n\n"
                                f"Verifique que el archivo tenga el formato correcto:\n"
-                               f"CLAVE | DESCRIPCION | COSTO | P/VENTA | CANTIDAD")
+                               f"CLAVE | DESCRIPCION | COSTO | P/VENTA | CANTIDAD | CATEGORIA (opcional) | MARCA (opcional) | CODIGO DE BARRAS (opcional)")
 
     def clear_database(self):
         """Clear all data from database with multi-step confirmation"""
@@ -1344,39 +2262,80 @@ class POSApplication:
             messagebox.showerror("Error",
                                f"Error al limpiar la base de datos:\n{str(e)}")
 
+    def increment_inventory_quantity(self, product):
+        """Helper method to increment product quantity in inventory"""
+        product_id, barcode_val, product_barcode_val, name, cost, price, quantity, category, brand = product
+
+        # Use the Clave (internal code) for updating
+        if self.db.increment_product_quantity(barcode_val, 1):
+            new_quantity = quantity + 1
+            messagebox.showinfo("Inventario Actualizado",
+                              f"Nombre: {name}\n"
+                              f"Cantidad anterior: {quantity}\n"
+                              f"Cantidad nueva: {new_quantity}\n"
+                              f"Precio: ${price:.1f}\n"
+                              f"Categoría: {category}\n"
+                              f"Marca: {brand}")
+            self.refresh_inventory()
+        else:
+            messagebox.showerror("Error", "No se pudo actualizar el inventario!")
+
     def scan_product_inventory(self, event):
-        """Handle barcode scan in inventory tab - Context-aware behavior"""
+        """Handle barcode scan in inventory tab - Context-aware behavior with partial matching"""
         barcode = self.inv_barcode_entry.get().strip()
 
         if not barcode:
             return
 
-        # Check if product exists
-        product = self.db.get_product_by_barcode(barcode)
-
+        # 1. Try exact Código de barras match
+        product = self.db.get_product_by_product_barcode(barcode)
         if product:
-            # Product exists - increment quantity by 1
-            product_id, barcode_val, name, cost, price, quantity, category = product
+            self.increment_inventory_quantity(product)
+            self.inv_barcode_entry.delete(0, tk.END)
+            self.inv_barcode_entry.focus()
+            return
 
-            if self.db.increment_product_quantity(barcode, 1):
-                new_quantity = quantity + 1
-                messagebox.showinfo("Inventario Actualizado",
-                                  f"Producto: {name}\n"
-                                  f"Cantidad anterior: {quantity}\n"
-                                  f"Cantidad nueva: {new_quantity}\n"
-                                  f"Precio: ${price:.2f}\n"
-                                  f"Categoría: {category}")
-                self.refresh_inventory()
+        # 2. Try exact Clave match
+        product = self.db.get_product_by_barcode(barcode)
+        if product:
+            self.increment_inventory_quantity(product)
+            self.inv_barcode_entry.delete(0, tk.END)
+            self.inv_barcode_entry.focus()
+            return
+
+        # 3. Try partial Clave match
+        products = self.db.search_products_by_clave_partial(barcode)
+        if products:
+            if len(products) == 1:
+                # Auto-select if only one match
+                self.increment_inventory_quantity(products[0])
             else:
-                messagebox.showerror("Error", "No se pudo actualizar el inventario!")
-        else:
-            # Product doesn't exist - prompt to create new product
-            result = messagebox.askyesno("Producto No Encontrado",
-                                        f"El código de barras '{barcode}' no existe.\n\n"
-                                        f"¿Desea crear un nuevo producto?")
+                # Show selection dialog for multiple matches
+                self.show_product_selection_dialog(products, barcode, self.increment_inventory_quantity)
+            self.inv_barcode_entry.delete(0, tk.END)
+            self.inv_barcode_entry.focus()
+            return
 
-            if result:
-                self.create_new_product_dialog(barcode)
+        # 4. Try partial Código de barras match
+        products = self.db.search_products_by_barcode_partial(barcode)
+        if products:
+            if len(products) == 1:
+                # Auto-select if only one match
+                self.increment_inventory_quantity(products[0])
+            else:
+                # Show selection dialog for multiple matches
+                self.show_product_selection_dialog(products, barcode, self.increment_inventory_quantity)
+            self.inv_barcode_entry.delete(0, tk.END)
+            self.inv_barcode_entry.focus()
+            return
+
+        # 5. Not found - prompt to create new product
+        result = messagebox.askyesno("Producto No Encontrado",
+                                    f"El código '{barcode}' no existe.\n\n"
+                                    f"¿Desea crear un nuevo producto?")
+
+        if result:
+            self.create_new_product_dialog(barcode)
 
         self.inv_barcode_entry.delete(0, tk.END)
         self.inv_barcode_entry.focus()
@@ -1397,12 +2356,14 @@ class POSApplication:
         form_frame.pack(pady=10, padx=20, fill='both', expand=True)
 
         fields = [
-            ("Código de Barras:", "barcode", barcode),
+            ("Clave (Código Interno):", "barcode", barcode),
+            ("Código de barras:", "product_barcode", ""),
             ("Nombre del Producto:", "name", ""),
             ("Costo ($):", "cost", "0"),
             ("Precio de Venta ($):", "price", ""),
             ("Cantidad:", "quantity", "1"),
-            ("Categoría:", "category", "General")
+            ("Categoría:", "category", "General"),
+            ("Marca:", "brand", "General")
         ]
 
         dialog_entries = {}
@@ -1428,11 +2389,13 @@ class POSApplication:
 
         def save_product():
             barcode_val = dialog_entries['barcode'].get().strip()
+            product_barcode_val = dialog_entries['product_barcode'].get().strip()
             name = dialog_entries['name'].get().strip()
             cost_str = dialog_entries['cost'].get().strip() or "0"
             price_str = dialog_entries['price'].get().strip()
             quantity_str = dialog_entries['quantity'].get().strip()
             category = dialog_entries['category'].get().strip() or "General"
+            brand = dialog_entries['brand'].get().strip() or "General"
 
             if not all([barcode_val, name, price_str, quantity_str]):
                 messagebox.showerror("Error", "Por favor complete todos los campos requeridos!")
@@ -1455,12 +2418,12 @@ class POSApplication:
                 messagebox.showerror("Error", "Costo, precio o cantidad inválidos!")
                 return
 
-            if self.db.add_product(barcode_val, name, price, quantity, category, cost):
+            if self.db.add_product(barcode_val, name, price, quantity, category, cost, brand, product_barcode_val):
                 messagebox.showinfo("Éxito", f"Producto '{name}' añadido exitosamente!")
                 self.refresh_inventory()
                 dialog.destroy()
             else:
-                messagebox.showerror("Error", "No se pudo añadir el producto. El código de barras puede ya existir.")
+                messagebox.showerror("Error", "No se pudo añadir el producto. La clave puede ya existir.")
 
         ttk.Button(button_frame, text="Guardar", command=save_product).pack(side='left', padx=5)
         ttk.Button(button_frame, text="Cancelar", command=dialog.destroy).pack(side='left', padx=5)
@@ -1470,11 +2433,11 @@ class POSApplication:
 
     def show_product_details(self, product):
         """Display complete product information in a dialog"""
-        product_id, barcode, name, cost, price, quantity, category = product
+        product_id, barcode, product_barcode, name, cost, price, quantity, category, brand = product
 
         details_dialog = tk.Toplevel(self.root)
         details_dialog.title("Detalles del Producto")
-        details_dialog.geometry("400x300")
+        details_dialog.geometry("400x400")
         details_dialog.transient(self.root)
         details_dialog.grab_set()
 
@@ -1487,12 +2450,14 @@ class POSApplication:
 
         info_fields = [
             ("ID:", str(product_id)),
-            ("Código de Barras:", barcode),
+            ("Clave (Código Interno):", barcode),
+            ("Código de barras:", product_barcode if product_barcode else "N/A"),
             ("Nombre:", name),
-            ("Precio:", f"${price:.2f}"),
-            ("Costo:", f"${cost:.2f}"),
+            ("Precio:", f"${price:.1f}"),
+            ("Costo:", f"${cost:.1f}"),
             ("Cantidad en Stock:", str(quantity)),
             ("Categoría:", category),
+            ("Marca:", brand),
             ("Estado:", "En Stock" if quantity > 0 else "Agotado")
         ]
 
@@ -1505,6 +2470,27 @@ class POSApplication:
         # Close button
         ttk.Button(details_dialog, text="Cerrar",
                   command=details_dialog.destroy).pack(pady=15)
+
+    def schedule_daily_report(self):
+        """Schedule daily report generation at 3:00 PM"""
+        from datetime import datetime
+
+        now = datetime.now()
+        target_hour = 15  # 3 PM
+        target_minute = 0
+
+        # Check if it's time to generate report
+        if now.hour == target_hour and now.minute == target_minute:
+            # Generate report for today
+            try:
+                filename = self.generate_sales_report_pdf()
+                if filename:
+                    print(f"Daily report generated: {filename}")
+            except Exception as e:
+                print(f"Error generating daily report: {e}")
+
+        # Schedule next check in 60 seconds
+        self.root.after(60000, self.schedule_daily_report)  # Check every minute
 
 # Main execution
 if __name__ == "__main__":
