@@ -1442,12 +1442,12 @@ class POSApplication:
         receipt_lines = []
 
         # Business header
-        # receipt_lines.append("=" * 12)
-        receipt_lines.append("TIO ADAN - PUNTO DE VENTA")
-        # receipt_lines.append("=" * 12)
-        receipt_lines.append("Calle Principal #123")
-        receipt_lines.append("Centro, Ciudad, CP 12345")
-        receipt_lines.append("Tel: (123) 456-7890")
+        receipt_lines.append("=" * 12)
+        receipt_lines.append("PAME SUSPENSIONES")
+        receipt_lines.append("=" * 12)
+        receipt_lines.append("Av. José María Morelos No.39 Torres de Potrero")
+        receipt_lines.append("C.P.01840 Alvaro Obregón, CDMX")
+        receipt_lines.append("Tels: 55-8952-1039 / 55-8926-0347")
         # receipt_lines.append("RFC: XAXX010101000")
 
         # Receipt info
@@ -1470,7 +1470,7 @@ class POSApplication:
         receipt_lines.append("")
 
         # Footer
-        # receipt_lines.append("=" * 12)
+        receipt_lines.append("=" * 12)
 
         return "\n".join(receipt_lines)
 
@@ -1498,11 +1498,12 @@ class POSApplication:
 
         # Business header
         add_left_text('=' * 32, 8)
-        add_left_text('TIO ADAN - POS', 8)
+        add_left_text('PAME SUSPENSIONES', 8)
         add_left_text('=' * 32, 8)
-        add_left_text('Calle Principal #123', 8)
-        add_left_text('Centro, CP 12345', 8)
-        add_left_text('Tel: (123) 456-7890', 8)
+        add_left_text('', 8)
+        add_left_text('Av. José María Morelos No.39 Torres de Potrero', 8)
+        add_left_text('C.P.01840 Alvaro Obregón, CDMX', 8)
+        add_left_text('Tels: 55-8952-1039 / 55-8926-0347', 8)
 
         # Add spacing
         pdf.ln(1)
